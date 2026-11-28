@@ -8,7 +8,9 @@ import copy
 import json
 import logging
 import os
+import random
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -38,6 +40,112 @@ def _historian_failure_reason(error: BaseException) -> str:
 
     summary = f"{type(error).__name__}: {error}"[:_HISTORIAN_FAILURE_REASON_LIMIT]
     return summary.strip() or type(error).__name__
+
+
+# Writer-acquisition contention (the SQLITE_BUSY family) is transient: the
+# upstream store's single writer slot is briefly held by a sibling historian
+# pass, a doctor scan, or host tooling. The affected store round-trips retry
+# a bounded number of times before the pass records an honest failed row, so
+# one-off lock contention stops failing whole historian passes.
+#
+# Conservative allowlist over the vendored dist's contention spellings:
+# ``SQLITE_BUSY`` / ``SQLITE_BUSY_SNAPSHOT`` / ``SQLITE_BUSY_OR_LOCKED``,
+# SQLite's "database is locked", and the dist's acquisition-busy exception
+# name. Anything outside this family is never retried.
+_HISTORIAN_CONTENTION_SIGNATURES = (
+    "sqliteacquisitionbusyerror",
+    "sqlite_busy",
+    "database is locked",
+    "writer acquisition remained busy",
+)
+#: Extra attempts beyond the first before exhaustion records the failure.
+_HISTORIAN_CONTENTION_EXTRA_ATTEMPTS = 2
+#: Base backoff before a retry; doubles per attempt.
+_HISTORIAN_CONTENTION_BACKOFF_SECONDS = 0.25
+#: Hard cap for any single backoff sleep.
+_HISTORIAN_CONTENTION_BACKOFF_MAX_SECONDS = 1.0
+#: Uniform jitter added to each backoff sleep.
+_HISTORIAN_CONTENTION_JITTER_SECONDS = 0.05
+#: Ceiling for total added backoff wall-clock across a wrapped call.
+_HISTORIAN_CONTENTION_BACKOFF_BUDGET_SECONDS = 2.0
+# Upstream renews compartment leases every 60 seconds against a five-minute
+# TTL; the constant is module-level so tests can exercise lease-loss races.
+_HISTORIAN_LEASE_RENEW_INTERVAL_SECONDS = 60.0
+
+
+def _is_historian_contention_error(error: BaseException) -> bool:
+    """Whether the error is transient writer-acquisition contention.
+
+    Matches the class name plus the message against the conservative
+    SQLITE_BUSY-family allowlist; everything else returns False so foreign
+    failures keep their immediate, un-retried behavior.
+    """
+
+    summary = f"{type(error).__name__}: {error}".lower()
+    return any(
+        signature in summary for signature in _HISTORIAN_CONTENTION_SIGNATURES
+    )
+
+
+def _historian_store_call(
+    operation: Callable[[], Any],
+    *,
+    description: str,
+    can_retry: Callable[[], bool] | None = None,
+    before_retry: Callable[[], None] | None = None,
+) -> Any:
+    """Run one store round-trip, retrying bounded writer-acquisition contention.
+
+    Contention-family errors retry up to
+    ``_HISTORIAN_CONTENTION_EXTRA_ATTEMPTS`` extra times with short jittered
+    backoff inside ``_HISTORIAN_CONTENTION_BACKOFF_BUDGET_SECONDS``; each
+    retry warns (attempt, elapsed) for ops observability. A ``can_retry``
+    gate that turns False (e.g. lost publish lease) re-raises immediately so
+    the pass unwinds through the existing abort path. Any non-contention
+    exception re-raises immediately, and exhausted retries re-raise the
+    contention error so the unchanged recording path writes the same
+    reasoned failed row as before. ``before_retry`` (the host-budget
+    checkpoint) runs before each retry attempt; ``HostBudgetExceeded``
+    raised there propagates unwrapped as a benign abort.
+    """
+
+    started = time.monotonic()
+    backoff_remaining = _HISTORIAN_CONTENTION_BACKOFF_BUDGET_SECONDS
+    for attempt in range(1, _HISTORIAN_CONTENTION_EXTRA_ATTEMPTS + 2):
+        try:
+            return operation()
+        except Exception as error:
+            if not _is_historian_contention_error(error):
+                raise
+            if can_retry is not None and not can_retry():
+                log.warning(
+                    "Magic Context historian %s hit writer-acquisition "
+                    "contention without a healthy lease; not retrying",
+                    description,
+                )
+                raise
+            if attempt > _HISTORIAN_CONTENTION_EXTRA_ATTEMPTS:
+                raise
+            delay = min(
+                _HISTORIAN_CONTENTION_BACKOFF_SECONDS * (2 ** (attempt - 1)),
+                _HISTORIAN_CONTENTION_BACKOFF_MAX_SECONDS,
+            )
+            delay += random.uniform(0, _HISTORIAN_CONTENTION_JITTER_SECONDS)
+            delay = min(delay, max(backoff_remaining, 0.0))
+            log.warning(
+                "Magic Context historian %s hit writer-acquisition contention "
+                "(attempt %d, elapsed %.1fs); retrying in %.2fs",
+                description,
+                attempt,
+                time.monotonic() - started,
+                delay,
+            )
+            if delay > 0:
+                time.sleep(delay)
+                backoff_remaining -= delay
+            if before_retry is not None:
+                before_retry()
+    raise AssertionError("unreachable retry loop exit")  # pragma: no cover
 
 
 def _resolve_host_project_root() -> str:
@@ -355,6 +463,10 @@ class MagicContextEngine(_ContextEngineBase):
         # lets the bridge default to a benign "aborted" outcome.
         terminal_outcome: dict[str, str] | None = None
         lease_stop = threading.Event()
+        # Set by renew_lease on lease loss / renewal failure; publish retries
+        # require a healthy lease so they never double-publish against a
+        # transaction another harness may have taken over.
+        lease_unhealthy = threading.Event()
         lease_thread: threading.Thread | None = None
         try:
             _host_budget.checkpoint()
@@ -386,17 +498,24 @@ class MagicContextEngine(_ContextEngineBase):
             if boundary_snapshot:
                 payload["boundary_snapshot"] = boundary_snapshot
             _host_budget.checkpoint()
-            prepared = client.call("historian_prepare", payload, timeout=60)
+            prepared = _historian_store_call(
+                lambda: client.call("historian_prepare", payload, timeout=60),
+                description="prepare",
+                before_retry=_host_budget.checkpoint,
+            )
             _host_budget.tick()
             if not prepared.get("ready"):
                 return None
             prepared_started = True
 
             def renew_lease() -> None:
-                # Upstream renews compartment leases every 60 seconds against a
-                # five-minute TTL. Keep the same cadence while Hermes owns the
-                # slow model call so another harness cannot duplicate the pass.
-                while not lease_stop.wait(60.0):
+                # Upstream renews compartment leases every 60 seconds against
+                # a five-minute TTL (module constant so tests can exercise
+                # lease-loss races). Keep the same cadence while Hermes owns
+                # the slow model call so another harness cannot duplicate the
+                # pass. Either failure mode marks the lease unhealthy before
+                # returning, which gates publish retries off.
+                while not lease_stop.wait(_HISTORIAN_LEASE_RENEW_INTERVAL_SECONDS):
                     try:
                         renewed = client.call(
                             "historian_renew",
@@ -408,6 +527,7 @@ class MagicContextEngine(_ContextEngineBase):
                                 "Magic Context historian lease was lost for %s",
                                 session_id,
                             )
+                            lease_unhealthy.set()
                             return
                     except Exception:
                         log.warning(
@@ -415,7 +535,11 @@ class MagicContextEngine(_ContextEngineBase):
                             session_id,
                             exc_info=True,
                         )
+                        lease_unhealthy.set()
                         return
+
+            def lease_healthy() -> bool:
+                return not lease_unhealthy.is_set()
 
             lease_thread = threading.Thread(
                 target=renew_lease,
@@ -438,10 +562,15 @@ class MagicContextEngine(_ContextEngineBase):
             )
             _host_budget.tick()
             _host_budget.checkpoint()
-            published = client.call(
-                "historian_publish",
-                {"session_id": session_id, "output": output},
-                timeout=60,
+            published = _historian_store_call(
+                lambda: client.call(
+                    "historian_publish",
+                    {"session_id": session_id, "output": output},
+                    timeout=60,
+                ),
+                description="publish",
+                can_retry=lease_healthy,
+                before_retry=_host_budget.checkpoint,
             )
             _host_budget.tick()
 
@@ -457,10 +586,15 @@ class MagicContextEngine(_ContextEngineBase):
                 )
                 _host_budget.tick()
                 _host_budget.checkpoint()
-                published = client.call(
-                    "historian_publish",
-                    {"session_id": session_id, "output": repaired},
-                    timeout=60,
+                published = _historian_store_call(
+                    lambda: client.call(
+                        "historian_publish",
+                        {"session_id": session_id, "output": repaired},
+                        timeout=60,
+                    ),
+                    description="publish (repair)",
+                    can_retry=lease_healthy,
+                    before_retry=_host_budget.checkpoint,
                 )
                 _host_budget.tick()
 
@@ -476,14 +610,19 @@ class MagicContextEngine(_ContextEngineBase):
                 )
                 _host_budget.tick()
                 _host_budget.checkpoint()
-                published = client.call(
-                    "historian_publish",
-                    {
-                        "session_id": session_id,
-                        "output": edited,
-                        "editor_pass": True,
-                    },
-                    timeout=60,
+                published = _historian_store_call(
+                    lambda: client.call(
+                        "historian_publish",
+                        {
+                            "session_id": session_id,
+                            "output": edited,
+                            "editor_pass": True,
+                        },
+                        timeout=60,
+                    ),
+                    description="publish (editor)",
+                    can_retry=lease_healthy,
+                    before_retry=_host_budget.checkpoint,
                 )
                 _host_budget.tick()
 
