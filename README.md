@@ -235,6 +235,18 @@ line with the trailing-24h count of partial-coverage success rows
 (`status='success'` with `unprocessed_from` inside the chunk); salvaged
 and model-emitted markers are indistinguishable in telemetry by design.
 
+The shared store's SQLite writer-acquisition contention family
+(finding d59758598379, writer lane: a transient
+`SqliteAcquisitionBusyError` / `SQLITE_BUSY` / `database is locked`
+failure while a historian pass acquires the writer under bursty load)
+gets its own observability lane: `doctor` counts the trailing-24h
+failed historian rows matching the family and WARNs with the count
+when events exist — INFO at zero, WARN when the counter itself cannot
+read the store. WARN-only by design (contention is an operator signal,
+never a health-gate verdict): the lane keeps chronic contention
+visible on every doctor cycle while the structural, census-gated
+contention work is pending.
+
 ### 1d. Repository provenance guard
 
 Maestro's phase-1 probe pins this repository's canonical origin
@@ -342,6 +354,28 @@ authoritative signal. The version-drift WARN fires when any
 discovered copy is newer than the build-validated pin, not just the
 primary, because the shared store migrates with the newest copy on
 the machine. Here too the doctor never writes.
+
+The doctor's fresh sidecar boot gets the same honest-degradation
+treatment (finding d59758598379: under host memory/swap pressure
+the boot itself can die at thread creation — a Node-side signal
+death at hello (`status -6`, `uv_thread_create`) or a Python-side
+spawn `[Errno 11] Resource temporarily unavailable` — while the
+shared store it would serve stays perfectly healthy, and maestro's
+evaluator reads any doctor FAIL as a subsystem outage). When the
+failure text matches that boot-window resource-exhaustion family
+and a read-only corroboration gate confirms the subsystem is alive
+— freshest write across the store's activity tables inside 24 h
+(the historian legitimately idles for days; sessions do not), no
+failed historian row inside 72 h, migration lane readable, and
+the classification guard present and matching — `doctor` renders
+a typed **WARN** naming the matched shape and the corroboration
+evidence instead of the generic FAIL, keeping `rc==0` and
+`FAIL 0` for the evaluator exactly like the wall-budget and
+bind-contention lanes. Anything else — an unrecognized crash
+shape, a stale store, a fresh failed historian row, a guard
+problem, or a gate that cannot read the store at all — falls
+through to the generic FAIL unchanged: classify then corroborate,
+never classify alone.
 
 ### 2. Manual install (fallback)
 
