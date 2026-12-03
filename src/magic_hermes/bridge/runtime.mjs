@@ -2999,19 +2999,34 @@ function createHermesDreamerClient(parentSession) {
         record.childHandle = result?.handle ?? null;
         const toolParts = Array.isArray(result?.tool_history)
           ? result.tool_history.map((item) => ({
+              // Item 517: upstream Magic Context 0.49.91+ (hasCompletedToolCall)
+              // requires tool parts to carry state.status === "completed"
+              // before a refreshed primer answer is committed; it never reads
+              // state.metadata.status. The bridge previously wrote the Hermes
+              // child status only into state.metadata.status, so every real
+              // Dreamer investigation tool call was invisible to the commit
+              // guard and refreshed answers were silently never committed
+              // (pin 0.49.90 was the last working version). Map Hermes
+              // ok -> completed; keep metadata.status verbatim for
+              // observability. error/unknown stay non-completed (fail-closed,
+              // same as upstream's own error state).
               type: "tool",
               tool: String(item?.tool_name || "unknown"),
-              state: {
-                input:
-                  item?.tool_input && typeof item.tool_input === "object"
-                    ? item.tool_input
-                    : {},
-                metadata: {
-                  input_bytes: Number(item?.input_bytes || 0),
-                  output_bytes: Number(item?.output_bytes || 0),
-                  status: String(item?.status || "")
-                }
-              }
+              state: (() => {
+                const toolStatus = String(item?.status || "");
+                return {
+                  status: toolStatus === "ok" ? "completed" : toolStatus,
+                  input:
+                    item?.tool_input && typeof item.tool_input === "object"
+                      ? item.tool_input
+                      : {},
+                  metadata: {
+                    input_bytes: Number(item?.input_bytes || 0),
+                    output_bytes: Number(item?.output_bytes || 0),
+                    status: toolStatus
+                  }
+                };
+              })()
             }))
           : [];
         record.messages.push({
