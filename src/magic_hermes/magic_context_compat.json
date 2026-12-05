@@ -1,8 +1,8 @@
 {
   "package": "@cortexkit/pi-magic-context",
   "repository": "cortexkit/magic-context",
-  "release_tag": "v0.49.113",
-  "tested_version": "0.49.113",
+  "release_tag": "v0.49.115",
+  "tested_version": "0.49.115",
   "supported_series": [
     0,
     49
