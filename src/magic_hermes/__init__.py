@@ -1,3 +1,3 @@
 """Thin Hermes connector for the official Magic Context runtime."""
 
-__version__ = "0.3.110"
+__version__ = "0.3.111"
